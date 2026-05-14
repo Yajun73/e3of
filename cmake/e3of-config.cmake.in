@@ -1,0 +1,14 @@
+# E3oF CMake package configuration template
+#
+# Provides imported targets:
+#   e3of_core            — platform-independent engine
+#   e3of_platform_mock   — RAM-backed mock (PC only)
+#   e3of_platform_h5     — STM32H5 flash interface (requires HAL)
+#
+# Usage from integrator project:
+#   find_package(e3of REQUIRED)
+#   target_link_libraries(my_app PRIVATE e3of_core e3of_platform_h5)
+
+@PACKAGE_INIT@
+
+include("${CMAKE_CURRENT_LIST_DIR}/e3of-targets.cmake")

@@ -1,0 +1,27 @@
+# E3oF Doxygen configuration
+# Usage: ninja doc  (from CMake build directory)
+
+PROJECT_NAME           = "E3oF"
+PROJECT_BRIEF          = "EEPROM Emulator on FLASH"
+PROJECT_NUMBER         = 1.0
+
+INPUT                  = ../core ../platform
+RECURSIVE              = NO
+FILE_PATTERNS          = *.h *.c
+
+OPTIMIZE_OUTPUT_C      = YES
+EXTRACT_ALL            = YES
+EXTRACT_STATIC         = YES
+EXTRACT_PRIVATE        = NO
+
+GENERATE_HTML          = YES
+GENERATE_LATEX         = NO
+GENERATE_XML           = NO
+
+HTML_OUTPUT            = html
+HTML_TIMESTAMP         = YES
+
+QUIET                  = YES
+WARN_IF_UNDOCUMENTED   = YES
+WARN_IF_DOC_ERROR      = YES
+WARN_NO_PARAMDOC       = YES
