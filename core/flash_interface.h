@@ -41,19 +41,24 @@ uint32_t FI_DetectInactiveBankBase(void);
  *  -------------------------------------------------------------------------- */
 
 /**
- * @brief  Resolve compile-time sector offsets into physical addresses.
+ * @brief  Resolve runtime sector offsets into physical addresses.
  * @param  inactive_bank_base  Result from FI_DetectInactiveBankBase().
- * @param  addresses           [out] Array of PAGES_NUMBER physical addresses,
- *                             each 8 KB aligned.
+ * @param  sector_offsets      Bank-relative sector offsets.
+ * @param  page_count          Number of offsets to resolve.
+ * @param  addresses           [out] Array of physical addresses.
  */
-void FI_ResolveSectorAddresses(uint32_t inactive_bank_base, uint32_t* addresses);
+void FI_ResolveSectorAddresses(uint32_t inactive_bank_base,
+                               const uint32_t* sector_offsets,
+                               uint8_t page_count,
+                               uint32_t* addresses);
 
 /**
  * @brief  Get the mirror address for a page in the active bank.
- * @param  page_index  Logical page index (0 .. PAGES_NUMBER-1).
- * @return Physical address of the same sector offset in the active bank.
+ * @param  active_bank_base  Result from FI_DetectActiveBankBase().
+ * @param  sector_offset     Bank-relative sector offset.
+ * @return Physical mirror address in the active bank.
  */
-uint32_t FI_MirrorSectorAddress(uint8_t page_index);
+uint32_t FI_MirrorSectorAddress(uint32_t active_bank_base, uint32_t sector_offset);
 
 /* --------------------------------------------------------------------------
  *  Flash program / erase
@@ -83,21 +88,21 @@ void FI_ReadElement(uint32_t Address, uint8_t* buffer, uint16_t size);
 
 /**
  * @brief  Erase one or more Flash pages (polling mode).
- * @param  Page     Logical page index (0 .. PAGES_NUMBER-1).
- * @param  NbPages  Number of consecutive logical pages to erase.
+ * @param  PageAddress  Physical base address of the first page to erase.
+ * @param  NbPages      Number of consecutive physical pages to erase.
  * @return EE_OK on success, or EE_ERASE_ERROR.
  */
-EE_Status FI_PageErase(uint32_t Page, uint16_t NbPages);
+EE_Status FI_PageErase(uint32_t PageAddress, uint16_t NbPages);
 
 /**
  * @brief  Erase one or more Flash pages (interrupt-driven mode).
- * @param  Page     Logical page index (0 .. PAGES_NUMBER-1).
- * @param  NbPages  Number of consecutive logical pages to erase.
+ * @param  PageAddress  Physical base address of the first page to erase.
+ * @param  NbPages      Number of consecutive physical pages to erase.
  * @return EE_OK if the operation was started successfully, or EE_ERASE_ERROR.
  * @note   Completion is signalled through the platform's erase-complete
  *         callback, which should invoke E3oF_EndOfCleanup_UserCallback().
  */
-EE_Status FI_PageErase_IT(uint32_t Page, uint16_t NbPages);
+EE_Status FI_PageErase_IT(uint32_t PageAddress, uint16_t NbPages);
 
 /* --------------------------------------------------------------------------
  *  Error recovery

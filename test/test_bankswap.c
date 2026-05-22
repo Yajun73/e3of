@@ -13,63 +13,58 @@
 TEST(bank_swap)
 {
     E3oF_Instance inst;
+    E3oF_TestStorage storage;
     EE_Status     s;
 
-    /* Set up dual-bank simulation: Firmware in Bank A (0x08000000),
-     * EEPROM in Bank B (0x08100000). */
     MockFlash_SetBankBases(0x08000000UL, 0x08100000UL);
-
     MockFlash_Init();
+    E3oF_TestStorage_Init(&storage, NULL, PAGES_NUMBER, E3OF_TEST_DEFAULT_EEPROM_SIZE);
 
-    /* Cold boot — EEPROM in Bank B */
-    s = E3oF_Init(&inst, EE_FORCED_ERASE);
+    s = E3oF_Init(&inst, &storage.config, EE_FORCED_ERASE);
     ASSERT_OK(s);
     ASSERT(!E3oF_WasSwapped(&inst));
 
-    /* Write and sync data */
-    uint8_t d1[4] = {0x12, 0x34, 0x56, 0x78};
-    s = E3oF_Write(&inst, 0x0001, d1, 4);
+    uint8_t d1 = 0x12;
+    s = E3oF_Write(&inst, 0U, &d1, 1U);
     ASSERT_OK(s);
 
-    uint8_t d2[2] = {0xAB, 0xCD};
-    s = E3oF_Write(&inst, 0x0002, d2, 2);
+    uint8_t d2 = 0xAB;
+    s = E3oF_Write(&inst, 1U, &d2, 1U);
     ASSERT_OK(s);
 
     uint8_t d3 = 0x42;
-    s = E3oF_Write(&inst, 0x0003, &d3, 1);
+    s = E3oF_Write(&inst, 2U, &d3, 1U);
     ASSERT_OK(s);
 
     s = E3oF_Sync(&inst);
     ASSERT_OK(s);
 
-    /* Prepare for bank swap */
     s = E3oF_PrepareSwap(&inst);
     ASSERT_OK(s);
 
-    /* Simulate bank swap: firmware now in Bank B, EEPROM in Bank A */
     MockFlash_SetBankBases(0x08100000UL, 0x08000000UL);
 
-    /* New firmware boots */
     E3oF_Instance inst2;
-    s = E3oF_Init(&inst2, EE_CONDITIONAL_ERASE);
+    E3oF_TestStorage storage2;
+    E3oF_TestStorage_Init(&storage2, NULL, PAGES_NUMBER, E3OF_TEST_DEFAULT_EEPROM_SIZE);
+
+    s = E3oF_Init(&inst2, &storage2.config, EE_CONDITIONAL_ERASE);
     ASSERT_OK(s);
 
-    /* Should detect the swap */
     ASSERT(E3oF_WasSwapped(&inst2));
 
-    /* All data should be intact */
-    uint8_t val[4];
-    s = E3oF_Read(&inst2, 0x0001, val, 4);
+    uint8_t val;
+    s = E3oF_Read(&inst2, 0U, &val, 1U);
     ASSERT_OK(s);
-    ASSERT(memcmp(val, d1, 4) == 0);
+    ASSERT_EQ(val, d1);
 
-    uint8_t val2[2];
-    s = E3oF_Read(&inst2, 0x0002, val2, 2);
+    uint8_t val2;
+    s = E3oF_Read(&inst2, 1U, &val2, 1U);
     ASSERT_OK(s);
-    ASSERT(memcmp(val2, d2, 2) == 0);
+    ASSERT_EQ(val2, d2);
 
     uint8_t val3;
-    s = E3oF_Read(&inst2, 0x0003, &val3, 1);
+    s = E3oF_Read(&inst2, 2U, &val3, 1U);
     ASSERT_OK(s);
     ASSERT_EQ(val3, d3);
 

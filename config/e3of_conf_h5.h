@@ -19,6 +19,9 @@
 /** Number of EEPROM pages (Flash sectors). Minimum 2, any value supported. */
 #define PAGES_NUMBER             4U
 
+/** Maximum pages supported by one runtime instance in this build. */
+#define E3OF_MAX_PAGES           PAGES_NUMBER
+
 /** Endurance multiplier (1 = 10K erase cycles per page). */
 #define CYCLES_NUMBER            1U
 
@@ -36,23 +39,5 @@
  *  -------------------------------------------------------------------------- */
 
 #define EEPROM_SECTOR_OFFSETS    { 0x0F0000UL, 0x0F2000UL, 0x0F4000UL, 0x0F6000UL }
-
-/* --------------------------------------------------------------------------
- *  Variable definitions
- *
- *  Format: { VirtAddr, data_size, shadow_offset }
- *  - VirtAddr:   unique 16-bit ID (0x0000 and 0xFFFF reserved)
- *  - data_size:  1, 2, 4, 8, or 12 bytes
- *  - shadow_offset: byte offset into shadow RAM (must not overlap)
- *  -------------------------------------------------------------------------- */
-
-#define E3OF_VARIABLES \
-    { 0x0001U, 4,  0 },  /* serial_number   */ \
-    { 0x0002U, 1,  4 },  /* backlight_level */ \
-    { 0x0003U, 2,  5 },  /* contrast        */ \
-    { 0x0004U, 12, 7 }   /* calibration     */
-
-#define E3OF_VARIABLE_COUNT      4U
-#define E3OF_SHADOW_RAM_SIZE     19U
 
 #endif /* E3OF_CONF_H5_H */

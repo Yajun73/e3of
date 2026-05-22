@@ -11,11 +11,11 @@
 
 ## 1. Product Overview
 
-E3oF is a multi-instance, platform-independent embedded C module that emulates EEPROM using on-chip Flash memory. It presents a byte-oriented virtual EEPROM interface — variables identified by 16-bit addresses and sized 1–12 bytes — while transparently managing Flash page wear, data retention, and power-loss resilience.
+E3oF is a multi-instance, platform-independent embedded C module that emulates EEPROM using on-chip Flash memory. It presents a continuous byte-addressed virtual EEPROM interface using 16-bit start addresses and caller-provided byte counts while transparently managing Flash page wear, data retention, and power-loss resilience.
 
 **Clean-room implementation.** E3oF is built from scratch in original C11. Its design draws on concepts documented in AN4894 and the general approach of X-CUBE-EEPROM (page state machine, circular buffer, CRC-protected elements, wear-leveling), but it contains no code from that package and has zero compile-time or link-time dependency on it. The X-CUBE-EEPROM package is reference-only and will be removed from the repository before release.
 
-Writes are buffered in a per-instance shadow RAM and committed to Flash by a background sync task. This decouples application write latency from Flash program time and enables write-coalescing (multiple writes to the same variable between syncs produce only one Flash element).
+Writes are buffered in caller-provided per-instance shadow RAM and committed to Flash by a background sync task. This decouples application write latency from Flash program time and enables write-coalescing (multiple writes within the same 12-byte block between syncs produce only one Flash element).
 
 The target board runs two identical firmware images in Flash Bank A and Bank B, with the host selecting which bank is active. E3oF always operates in the **inactive** bank — when firmware runs from Bank A, EEPROM data lives in Bank B, and vice versa. Sector addresses are configured as bank-relative offsets. On firmware image switch, E3oF mirrors data to both banks so the incoming firmware finds its EEPROM data intact.
 
@@ -25,8 +25,8 @@ Key design decisions:
 2. **Non-contiguous sectors** — sectors are specified as a compile-time address array.
 3. **C11** — portable standard C11 (GCC, Clang, MSVC, arm-none-eabi-gcc).
 4. **Multiple instances** — opaque instance struct; all API functions take an instance pointer.
-5. **Shadow RAM** — 256 bytes max variable data per instance. Writes go to RAM, a background `E3oF_Sync()` task commits to Flash.
-6. **Written flag** — per-variable dirty bit in RAM; synced at element (16-byte) granularity.
+5. **Shadow RAM** — caller-owned EEPROM data buffer per instance. Writes go to RAM, a background `E3oF_Sync()` task commits to Flash.
+6. **Written flag** — per-byte dirty bit in RAM; synced at element (16-byte) granularity.
 7. **Element layout** — 12 bytes data + 2 bytes VirtAddr + 2 bytes CRC-16 = 16 bytes (one 128-bit Flash line).
 8. **Platform-independent core** — flash operations are an abstract contract. Platform layer provides `flash_interface.h` implementation.
 9. **Native PC testable** — RAM-backed mock flash backend.
@@ -36,9 +36,9 @@ Key design decisions:
 
 ### 1.1 Key Capabilities
 
-- Read/write variables as raw byte arrays (1–12 bytes per variable)
+- Read/write one or more bytes from a continuous virtual EEPROM space
 - Per-instance shadow RAM: writes are fast RAM copies, sync is deferred
-- Written-flag bitmask: tracks dirty variables; sync writes only what changed
+- Written-flag bitmask: tracks dirty bytes; sync writes only what changed
 - Wear-leveling via multi-page circular buffer with configurable endurance
 - CRC-16 protected elements (portable software CRC)
 - Power-loss safe state machine with page-header-based recovery
@@ -51,7 +51,7 @@ Key design decisions:
 ### 1.2 Non-Goals
 
 - Does not provide a filesystem or key-value store
-- Does not support runtime reconfiguration (sector list, variable layout locked at compile time)
+- Does not allocate EEPROM buffers; the application owns shadow RAM and written flags
 - Does not manage Flash write protection
 - Does not replace an external EEPROM IC — endurance ~10K erase cycles/sector baseline
 - Does not auto-sync — the application owns the sync schedule
@@ -124,7 +124,7 @@ Bank detection at boot: read the MCU's `SYSCFG` or option bytes to determine whi
 │  - Multi-instance state machine                          │
 │  - Shadow RAM + written-flag management                  │
 │  - Page state machine (per instance)                     │
-│  - Variable search & transfer                            │
+│  - 12-byte block search & transfer                       │
 │  - Portable CRC-16                                       │
 │  - Circular buffer management                            │
 │  - Platform-independent C11                              │
@@ -132,7 +132,7 @@ Bank detection at boot: read the MCU's `SYSCFG` or option bytes to determine whi
 │  Per-Instance Config (e3of_conf.h)                       │
 │  - EEPROM_SectorAddresses[N]                             │
 │  - PAGES_NUMBER, CYCLES_NUMBER                           │
-│  - Variable definition table (VirtAddr → size + offset)  │
+│  - Continuous EEPROM byte count                          │
 │  Provided by platform integrator                         │
 ├──────────────────────────────────────────────────────────┤
 │  Flash Interface Contract (flash_interface.h)            │
@@ -168,31 +168,31 @@ E3oF_Instance g_eeprom_calib;    // calibration data storage
 
 ### 3.3 Shadow RAM & Write Buffering
 
-Each instance owns a shadow RAM buffer where variable data resides. The buffer size is the sum of all defined variable sizes, capped at 256 bytes per instance.
+Each instance uses a caller-owned shadow RAM buffer where the current EEPROM byte values reside. The buffer size must be at least the configured virtual EEPROM byte capacity.
 
 ```
 Application write:
   E3oF_Write(inst, virtAddr=5, data, size=4)
-    → memcpy to shadow_ram[var_def.offset .. var_def.offset+3]
-    → set written_flags bit for variable 5
+    → memcpy to shadow_ram[5 .. 8]
+    → set written_flags bits for byte addresses 5..8
     → return EE_OK  (no Flash access)
 
 Background sync:
   E3oF_Sync(inst)
-    → For each variable with written_flags bit set:
-        Build 16-byte Flash element: [data(12) | CRC(2) | VirtAddr(2)]
+    → For each 12-byte EEPROM block with any written_flags bit set:
+        Build 16-byte Flash element: [block data(12) | CRC(2) | VirtAddr(2)]
         FI_WriteDoubleWord to active page at next free offset
-        Clear written_flags bit
+        Clear written_flags bits for that block
     → If element threshold hit: trigger transfer & cleanup
 ```
 
-**Read path:** `E3oF_Read` checks the written flag first. If dirty, it returns the shadow RAM value (giving the caller read-your-writes semantics). If clean, it searches Flash for the latest committed element.
+**Read path:** after `E3oF_Init()` restores the latest committed Flash elements into shadow RAM, `E3oF_Read()` validates the range and copies directly from shadow RAM. Foreground reads do not access Flash; Flash work is isolated to init/recovery, sync, cleanup, and swap flows.
 
 ### 3.4 Written Flag
 
-Each variable has a single dirty bit in a compact bitmask inside the instance. The flag is set by `E3oF_Write` and cleared by `E3oF_Sync` after the Flash element is programmed.
+Each EEPROM byte has a single dirty bit in a compact bitmask inside the instance. The flag is set by `E3oF_Write` and cleared by `E3oF_Sync` after the Flash element is programmed.
 
-Granularity is per-variable, which maps to one 16-byte Flash element. If a 12-byte variable is written, the entire 12-byte data goes into one element — you cannot partially sync a variable. This is "element alignment" for the written flag.
+Granularity is tracked per byte, then coalesced by 12-byte block during sync. Multiple dirty bytes in the same block consume one Flash element.
 
 ### 3.5 Flash Element Layout
 
@@ -207,9 +207,9 @@ Bits 127..32     Bits 31..16     Bits 15..0
 └───────────────┴───────────────┴──────────┘
 ```
 
-- **Data** (bits 127:32, 12 bytes) — the variable's value. Variables smaller than 12 bytes occupy the least-significant bytes of this field; upper bytes are zero.
+- **Data** (bits 127:32, 12 bytes) — one 12-byte virtual EEPROM block. The last block is zero-padded when the EEPROM size is not a multiple of 12.
 - **CRC-16** (bits 31:16) — CRC-16-ARC (polynomial `0x8005`), software-computed over the entire element.
-- **VirtAddr** (bits 15:0) — variable ID. 0x0000 and 0xFFFF reserved.
+- **VirtAddr** (bits 15:0) — internal Flash element ID. Public byte index 0 maps to ID 1. IDs 0 and 0xFFFF are invalid, and 0xFFFE is reserved for the swap marker.
 
 ### 3.6 Page Layout
 
@@ -221,7 +221,7 @@ Each 8 KB Flash sector = one logical page:
 │ (page state)  │        │        │                  │     = 4 × 16 = 64 bytes
 ├────────────────────────────────────────────────────┤
 │ Element 0     │ Element 1 │ ...     │ Elem 507     │  ← data area
-│ (variable)    │           │         │              │     = 8128 bytes
+│ (EEPROM data) │           │         │              │     = 8128 bytes
 └────────────────────────────────────────────────────┘
                               = 508 elements per page
 ```
@@ -242,7 +242,7 @@ State machine: **ERASED → RECEIVE → ACTIVE → VALID → ERASING → ERASED 
 
 Pages form a logical circular buffer 0..PAGES_NUMBER-1. When total written elements reach `NB_MAX_WRITTEN_ELEMENTS` (half of total capacity), a page transfer triggers:
 
-1. Find the latest Flash element for each variable across all VALID pages
+1. Find the latest Flash element for each 12-byte EEPROM block across all VALID pages
 2. Write fresh elements to a new RECEIVE page
 3. Mark old pages ERASING
 4. Cleanup (physical erase) completes the cycle, erasing pages in two ping-pong groups
@@ -278,27 +278,27 @@ Constraints:
 - The same offsets are used in both banks (mirrored layout)
 - Minimum 2 entries
 
-### 4.2 Variable Definition Table
+### 4.2 Virtual EEPROM Byte Space
 
-Rather than a simple `NB_OF_VARIABLES` count, each variable is defined with its virtual address, data size (1–12 bytes), and offset within the 256-byte shadow RAM:
+The application configures the virtual EEPROM as a continuous byte-addressed space through `E3oF_Config.shadow_ram_size`. Higher-level records are application-defined ranges within that space:
 
 ```c
-#define E3OF_VARIABLES \
-    { 0x0001, 4, 0   },  /* Var 1: 4 bytes at shadow[0..3]   */ \
-    { 0x0002, 2, 4   },  /* Var 2: 2 bytes at shadow[4..5]   */ \
-    { 0x0003, 1, 6   },  /* Var 3: 1 byte  at shadow[6]      */ \
-    { 0x0004, 12, 8  },  /* Var 4: 12 bytes at shadow[8..19] */ \
-    { 0x0005, 4, 20  },  /* Var 5: 4 bytes at shadow[20..23] */
+uint8_t shadow[312];
+uint8_t dirty[E3OF_WRITTEN_FLAGS_SIZE(sizeof(shadow))];
+const uint32_t sectors[] = { 0x0F0000UL, 0x0F2000UL };
 
-#define E3OF_VARIABLE_COUNT   5
-#define E3OF_SHADOW_RAM_SIZE  24   // sum of all sizes, max 256
+E3oF_Config cfg = {
+    sectors, 2U,
+    shadow, sizeof(shadow),
+    dirty
+};
 ```
 
 The integrator is responsible for ensuring:
-- Offsets do not overlap
-- Total shadow RAM size ≤ 256 bytes
-- Variable sizes are 1, 2, 4, 8, or 12 bytes
-- Virtual addresses are unique, non-zero, non-0xFFFF
+- The shadow RAM buffer has exactly `shadow_ram_size` EEPROM bytes
+- The written-flags bitset has `shadow_ram_size / 8 + 1` bytes
+- Application data layouts stay within public indexes `0..shadow_ram_size-1`
+- Internal Flash IDs 0 and 0xFFFF remain invalid; 0xFFFE is reserved for the swap marker
 
 ### 4.3 Required Parameters
 
@@ -308,9 +308,6 @@ The integrator is responsible for ensuring:
 | `PAGES_NUMBER` | `uint8_t` | ≥ 2, any value (odd or even), equals array length | Number of EEPROM pages |
 | `FLASH_BANK_SIZE` | `uint32_t` | Default 0x100000 (1 MB) | Size of one Flash bank |
 | `CYCLES_NUMBER` | `uint8_t` | ≥ 1 | Endurance multiplier (N × 10K cycles) |
-| `E3OF_VARIABLES` | var_def[] | Up to 256 bytes total data | Variable definitions (addr, size, offset) |
-| `E3OF_VARIABLE_COUNT` | `uint8_t` | 1..255 | Number of variables |
-| `E3OF_SHADOW_RAM_SIZE` | `uint8_t` | 1..256 | Total shadow RAM bytes |
 | `GUARD_PAGES_NUMBER` | `uint8_t` | 0, 1, 2, ... (any value) | Extra pages to reduce transfer frequency |
 | `E3OF_YEARS_TARGET` | `uint8_t` | Default 5 | Design endurance target in years |
 
@@ -323,13 +320,14 @@ NB_MAX_WRITTEN_ELEMENTS  = (508 × PAGES_NUMBER) / 2
 
 ### 4.5 Endurance-Guaranteed Minimum Sync Interval
 
-E3oF computes the **minimum allowed sync interval** to guarantee the configured endurance target. The application must not call `E3oF_Sync` more frequently than this interval (worst case: all variables dirty on every sync).
+E3oF computes endurance from the number of 12-byte blocks that can be dirty at each sync. The application must not call `E3oF_Sync` more frequently than the interval required for its configured EEPROM size and update pattern.
 
 ```
 LIFETIME_ELEMENTS  = CYCLES_NUMBER × 10,000 × 508 × PAGES_NUMBER / 2
 TARGET_SECONDS     = E3OF_YEARS_TARGET × 365 × 86,400
 
-MIN_SYNC_INTERVAL_SEC = ⌈E3OF_VARIABLE_COUNT × TARGET_SECONDS / LIFETIME_ELEMENTS⌉
+DIRTY_BLOCKS_WORST = ceil(shadow_ram_size / 12)
+MIN_SYNC_INTERVAL_SEC = ⌈DIRTY_BLOCKS_WORST × TARGET_SECONDS / LIFETIME_ELEMENTS⌉
 ```
 
 As compile-time constants:
@@ -345,11 +343,10 @@ As compile-time constants:
 #define E3OF_TARGET_SECONDS \
     ((uint64_t)(E3OF_YEARS_TARGET) * E3OF_SECONDS_PER_YEAR)
 
-#define E3OF_MIN_SYNC_INTERVAL_SEC \
-    ((uint32_t)(((uint64_t)(E3OF_VARIABLE_COUNT) * E3OF_TARGET_SECONDS + E3OF_LIFETIME_ELEMENTS - 1) / E3OF_LIFETIME_ELEMENTS))
+/* Compute with the application's configured shadow_ram_size. */
 ```
 
-**Example:** PAGES_NUMBER=2, CYCLES_NUMBER=1, E3OF_VARIABLE_COUNT=10, E3OF_YEARS_TARGET=5
+**Example:** PAGES_NUMBER=2, CYCLES_NUMBER=1, shadow_ram_size=120, E3OF_YEARS_TARGET=5
 → `E3OF_MIN_SYNC_INTERVAL_SEC` = 311 seconds (≈ 5.2 minutes). The application must sync at most every 5.2 minutes.
 
 **Example:** PAGES_NUMBER=3, otherwise same → 207 seconds (≈ 3.5 minutes).
@@ -362,17 +359,15 @@ _Static_assert(APP_SYNC_PERIOD_SEC >= E3OF_MIN_SYNC_INTERVAL_SEC,
                "Sync period too short for 5-year endurance target");
 ```
 
-**Note:** This is worst-case (all variables dirty every sync). If the application has a subset of hot variables, actual endurance will be proportionally longer.
+**Note:** This is worst-case (all 12-byte blocks dirty every sync). If the application has a subset of hot blocks, actual endurance will be proportionally longer.
 
 ### 4.6 Compile-Time Safety Checks
 
 ```c
 _Static_assert(PAGES_NUMBER >= 2,
                "PAGES_NUMBER must be at least 2");
-_Static_assert(E3OF_SHADOW_RAM_SIZE <= 256,
-               "Shadow RAM exceeds 256-byte limit per instance");
-_Static_assert(E3OF_VARIABLE_COUNT <= (PAGES_NUMBER * E3OF_ELEMENTS_PER_PAGE / 2),
-               "Too many variables for configured page count");
+_Static_assert(PAGES_NUMBER <= E3OF_MAX_PAGES,
+               "Page count exceeds instance capacity");
 ```
 
 ### 4.7 CRC Configuration
@@ -389,18 +384,8 @@ CRC-16-ARC (polynomial `0x8005`), portable software implementation (lookup-table
 #define GUARD_PAGES_NUMBER       0
 #define E3OF_YEARS_TARGET        5
 
-#define E3OF_VARIABLES \
-    { 0x0001, 4, 0  },   /* serial_number   */ \
-    { 0x0002, 1, 4  },   /* backlight_level */ \
-    { 0x0003, 2, 5  },   /* contrast        */ \
-    { 0x0004, 12, 7 },   /* calibration     */
-
-#define E3OF_VARIABLE_COUNT   4
-#define E3OF_SHADOW_RAM_SIZE  19
-
 // Computed: E3OF_LIFETIME_ELEMENTS      = 10,160,000
-// Computed: E3OF_MIN_SYNC_INTERVAL_SEC  = 62 sec (≈ 1.0 min)
-// Application must sync no faster than every 62 seconds (all vars dirty worst-case)
+// Application computes sync interval from its runtime shadow_ram_size
 //
 // Running from Bank A (0x08000000):
 //   Physical sectors: 0x080F0000, 0x080F2000, 0x080F4000, 0x080F6000
@@ -419,7 +404,7 @@ CRC-16-ARC (polynomial `0x8005`), portable software implementation (lookup-table
 #define GUARD_PAGES_NUMBER       0
 #define E3OF_YEARS_TARGET        5
 // Flash consumed: 3 × 8 KB = 24 KB
-// Computed: E3OF_MIN_SYNC_INTERVAL_SEC ≈ 207 sec (3.5 min) with 10 variables
+// Computed sync interval depends on runtime shadow_ram_size and dirty block count
 // Verified: 5-min sync → 7.3 years; 3.5-min sync → 5.1 years
 ```
 
@@ -432,11 +417,6 @@ CRC-16-ARC (polynomial `0x8005`), portable software implementation (lookup-table
 #define CYCLES_NUMBER            1
 #define GUARD_PAGES_NUMBER       0
 
-#define E3OF_VARIABLES \
-    { 0x0001, 4, 0 }, { 0x0002, 2, 4 }, { 0x0003, 1, 6 }
-
-#define E3OF_VARIABLE_COUNT   3
-#define E3OF_SHADOW_RAM_SIZE  7
 // Mock: bank_base defaults to 0; offsets are treated as absolute in single-bank test mode
 ```
 
@@ -607,11 +587,12 @@ All functions are reentrant across different instances. A single instance must n
 /**
  * @brief  Initialize an E3oF instance.
  * @param  inst       Pointer to caller-allocated instance
+ * @param  config     Sector offsets, EEPROM size, shadow RAM, and dirty flags
  * @param  eraseType  EE_FORCED_ERASE (cold boot) or EE_CONDITIONAL_ERASE (standby wakeup)
  * @return EE_OK on success
  * @note   Must be called once before any other API on this instance.
  */
-EE_Status E3oF_Init(E3oF_Instance* inst, EE_Erase_type eraseType);
+EE_Status E3oF_Init(E3oF_Instance* inst, const E3oF_Config* config, EE_Erase_type eraseType);
 
 /**
  * @brief  Format (erase) all pages for an instance, discarding all data.
@@ -624,33 +605,32 @@ EE_Status E3oF_Format(E3oF_Instance* inst, EE_Erase_type eraseType);
 
 ```c
 /**
- * @brief  Read a variable's value.
+ * @brief  Read bytes from the virtual EEPROM space.
  * @param  inst       Instance pointer
- * @param  virtAddr   Variable ID (1..E3OF_VARIABLE_COUNT, matching definition table)
- * @param  data       [out] Buffer to receive the value
- * @param  size       Size to read (must match the variable's defined size)
- * @retval EE_OK                      Value returned
- * @retval EE_NO_DATA                 Variable never written
- * @retval EE_INVALID_VIRTUALADDRESS  virtAddr not in definition table
+ * @param  virtAddr   Zero-based start byte index (0..config->shadow_ram_size-1)
+ * @param  data       [out] Buffer to receive size bytes
+ * @param  size       Number of consecutive bytes to read
+ * @retval EE_OK                      Bytes returned
+ * @retval EE_INVALID_VIRTUALADDRESS  Range is empty, reserved, or out of bounds
  *
- * @note   If the variable has a pending (un-synced) write in shadow RAM,
- *         the shadow value is returned. Otherwise the latest committed
- *         Flash value is returned.
+ * @note   Values are copied from shadow RAM only. E3oF_Init restores shadow
+ *         RAM from the latest committed Flash elements, and E3oF_Write updates
+ *         it directly.
  */
-EE_Status E3oF_Read(E3oF_Instance* inst, uint16_t virtAddr, uint8_t* data, uint8_t size);
+EE_Status E3oF_Read(E3oF_Instance* inst, uint16_t virtAddr, uint8_t* data, uint16_t size);
 
 /**
- * @brief  Write a variable's value (to shadow RAM only).
+ * @brief  Write bytes to the virtual EEPROM space (to shadow RAM only).
  * @param  inst       Instance pointer
- * @param  virtAddr   Variable ID
+ * @param  virtAddr   Zero-based start byte index
  * @param  data       Pointer to the value bytes
- * @param  size       Size in bytes (must match the variable's defined size)
+ * @param  size       Number of consecutive bytes to write
  * @return EE_OK or EE_INVALID_VIRTUALADDRESS
  *
  * @note   This writes to shadow RAM and sets the written flag. It does NOT
  *         access Flash. Call E3oF_Sync() to commit to Flash.
  */
-EE_Status E3oF_Write(E3oF_Instance* inst, uint16_t virtAddr, const uint8_t* data, uint8_t size);
+EE_Status E3oF_Write(E3oF_Instance* inst, uint16_t virtAddr, const uint8_t* data, uint16_t size);
 ```
 
 ### 7.3 Background Sync
@@ -662,21 +642,21 @@ EE_Status E3oF_Write(E3oF_Instance* inst, uint16_t virtAddr, const uint8_t* data
  * @return EE_OK, EE_CLEANUP_REQUIRED, or an error code
  *
  * @note   Call this periodically (e.g., from an RTOS task or main-loop tick).
- *         For each variable with its written flag set, one 16-byte element
- *         is programmed to Flash. If the element threshold is exceeded,
+ *         For each 12-byte block with any written flag set, one 16-byte
+ *         element is programmed to Flash. If the element threshold is exceeded,
  *         a page transfer is triggered internally and EE_CLEANUP_REQUIRED
  *         is returned — the caller should then invoke E3oF_CleanUp().
  *
- *         This function is synchronous and may take ~90 µs per dirty variable
+ *         This function is synchronous and may take ~90 µs per dirty block
  *         (Flash quad-word program time). Do not call from an ISR.
  */
 EE_Status E3oF_Sync(E3oF_Instance* inst);
 
 /**
  * @brief  Query whether an instance has pending (un-synced) writes.
- * @return Number of variables with written flag set
+ * @return Number of byte addresses with written flag set
  */
-uint8_t E3oF_PendingWrites(E3oF_Instance* inst);
+uint16_t E3oF_PendingWrites(E3oF_Instance* inst);
 ```
 
 ### 7.4 Cleanup
@@ -734,7 +714,7 @@ bool E3oF_WasSwapped(E3oF_Instance* inst);
 [Host swaps to Bank B]
 
 [After swap — firmware in Bank B boots]:
-  E3oF_Init(inst, EE_CONDITIONAL_ERASE)
+  E3oF_Init(inst, config, EE_CONDITIONAL_ERASE)
   if (E3oF_WasSwapped(inst)) {
       // Data was mirrored from previous run; populate shadow RAM from inactive bank (Bank A)
   }
@@ -868,7 +848,7 @@ doxygen_add_docs(doc core/ platform/ doc/Doxyfile)
 
 ```
 Power-On Reset
-  → E3oF_Init(inst, EE_FORCED_ERASE)
+  → E3oF_Init(inst, config, EE_FORCED_ERASE)
       → FI_CheckBankConfig()
       → Scan page headers across sector array
       → Erase any page not in ERASED state
@@ -881,7 +861,7 @@ Power-On Reset
 ### 10.2 Standby Wakeup
 
 ```
-  → E3oF_Init(inst, EE_CONDITIONAL_ERASE)
+  → E3oF_Init(inst, config, EE_CONDITIONAL_ERASE)
       → Scan pages, preserve existing data
       → Find current ACTIVE page, restore write pointer
       → Populate shadow RAM from latest Flash elements
@@ -893,19 +873,19 @@ Power-On Reset
 
 ```
 E3oF_Write(inst, addr, data, size)
-  → Look up variable definition by addr
-  → memcpy data → inst→shadow_ram[def.offset .. def.offset+size-1]
-  → Set inst→written_flags bit for this variable
+  → Validate addr..addr+size-1 within the EEPROM byte space
+  → memcpy data → inst→shadow_ram[addr .. addr+size-1]
+  → Set inst→written_flags bits for each byte in the range
   → Return EE_OK
 
 E3oF_Sync(inst)
-  → For each variable with written_flags set:
-      Build 128-bit element: [shadow_data(12) | CRC-16(2) | VirtAddr(2)]
+  → For each 12-byte EEPROM block with any written_flags bit set:
+      Build 128-bit element: [block data(12) | CRC-16(2) | VirtAddr(2)]
       // Write to inactive bank (primary)
       FI_WriteDoubleWord(inst→address_next_write, element, EE_SIMPLE_WRITE)
       inst→address_next_write += 16
       inst→nb_written_elements++
-      Clear written_flags bit
+      Clear written_flags bits for that block
   → If inst→nb_written_elements ≥ NB_MAX_WRITTEN_ELEMENTS:
       Trigger internal page transfer
       Return EE_CLEANUP_REQUIRED
@@ -916,16 +896,9 @@ E3oF_Sync(inst)
 
 ```
 E3oF_Read(inst, addr, data, size)
-  → Look up variable definition
-  → If written_flags bit set for this variable:
-      memcpy data ← inst→shadow_ram[def.offset .. def.offset+size-1]
-      Return EE_OK
-  → Else:
-      Walk pages in reverse chronological order
-      Match VirtAddr, verify CRC
-      Extract data bytes from element
-      If found: return EE_OK
-      If not found: return EE_NO_DATA
+  → Validate addr..addr+size-1 within the EEPROM byte space
+  -> memcpy shadow_ram[addr .. addr+size-1] to the caller buffer
+  → Return EE_OK
 ```
 
 ### 10.5 Cleanup
@@ -934,7 +907,7 @@ E3oF_Read(inst, addr, data, size)
 E3oF_CleanUp(inst)
   → Find ACTIVE + VALID pages
   → Mark ERASED page as RECEIVE
-  → For each variable (all defined, not just dirty):
+  → For each 12-byte EEPROM block:
         Find latest Flash element
         Write to RECEIVE page
   → Mark RECEIVE → ACTIVE
@@ -955,7 +928,7 @@ E3oF_PrepareSwap(inst)
 
 [Host performs bank swap — firmware reboots from other bank]
 
-E3oF_Init(inst, EE_CONDITIONAL_ERASE)
+E3oF_Init(inst, config, EE_CONDITIONAL_ERASE)
   → FI_DetectActiveBankBase()
   → FI_DetectInactiveBankBase()              // now the PREVIOUS active bank
   → FI_ResolveSectorAddresses(inactive_base) // EEPROM is now in the new inactive bank
@@ -987,11 +960,11 @@ Endurance scales **linearly** with both `PAGES_NUMBER` and `CYCLES_NUMBER`. Doub
 Lifetime(years) ∝ PAGES_NUMBER × CYCLES_NUMBER / sync_rate
 ```
 
-**Write-coalescing effect.** Shadow RAM decouples application writes from Flash programs. If a variable is written N times between `E3oF_Sync` calls, only one Flash element is consumed. The effective Flash write rate is determined by the sync interval, not the application write rate.
+**Write-coalescing effect.** Shadow RAM decouples application writes from Flash programs. If bytes in the same 12-byte block are written N times between `E3oF_Sync` calls, only one Flash element is consumed. The effective Flash write rate is determined by dirty block count and sync interval, not the application write rate.
 
 **Worked example: 256 bytes data, CYCLES_NUMBER = 1.**
 
-64 bytes of variable data updated at 1-second intervals, packed into ~10 variables (10 elements per sync). Remaining variables are on-demand (negligible).
+64 bytes of EEPROM data updated at 1-second intervals spans 6 blocks, so a worst-case sync consumes 6 elements. Remaining blocks are on-demand (negligible).
 
 Lifetime vs. sync interval vs. page count:
 
@@ -1027,9 +1000,8 @@ The on-demand writes are negligible — even hundreds per day add less than 0.1%
 | Operation | STM32H5 | PC Mock |
 |---|---|---|
 | `E3oF_Write` (4 bytes) | ~1 µs (memcpy) | ~0.1 µs |
-| `E3oF_Sync` (per dirty var) | ~90 µs (Flash quad-word program) | ~1 µs |
-| `E3oF_Read` (clean, cached) | ~50 µs | ~1 µs |
-| `E3oF_Read` (dirty, from shadow) | ~1 µs | ~0.1 µs |
+| `E3oF_Sync` (per dirty block) | ~90 us (Flash quad-word program) | ~1 us |
+| `E3oF_Read` (shadow RAM) | ~1 us | ~0.1 us |
 | `E3oF_Init` (conditional) | < 1 ms | < 1 ms |
 | `E3oF_Init` (forced erase) | ~100 ms/page | ~1 ms |
 | `E3oF_CleanUp` | 50–200 ms | ~5 ms |
@@ -1065,11 +1037,11 @@ The on-demand writes are negligible — even hundreds per day add less than 0.1%
 - **All sectors must be 8 KB** (uniform `FLASH_PAGE_SIZE` across all pages of all instances).
 - **PAGES_NUMBER supports odd values** (e.g., 3, 5, 7). Erase grouping handles the remainder — e.g., 3 pages split as group of 2 + group of 1 during ping-pong erase.
 - **Shadow RAM is volatile.** Data written but not synced is lost on reset/power-down. Application must call `E3oF_Sync` before entering low-power states.
-- **Maximum 256 bytes total variable data per instance.**
-- **Maximum variable size 12 bytes** (one 16-byte element stores one variable).
-- **Compile-time configuration only.** Variable table, sector list, page count are constants.
+- **EEPROM size can exceed 256 bytes.** The API uses `uint16_t` byte indexes and sizes.
+- **Sync granularity is 12 bytes.** One 16-byte element stores one 12-byte EEPROM block.
+- **Runtime instance configuration.** Sector list, EEPROM size, shadow RAM, and dirty flags come from `E3oF_Config`.
 - **No concurrent access to a single instance.** Caller serializes access per instance.
-- **Virtual addresses 0x0000 and 0xFFFF reserved.**
+- **Public byte index 0 is valid.** Internal Flash IDs are mapped from 12-byte blocks using `flash_id = block_index + 1`; IDs 0 and 0xFFFF are invalid, and 0xFFFE is reserved for the swap marker.
 - **Dual-bank 64-bit mode required** for STM32H5.
 - **MPU mandatory on H5** — all EEPROM sectors must be non-cacheable.
 - **No TrustZone.** Single-world operation.
@@ -1087,8 +1059,8 @@ The on-demand writes are negligible — even hundreds per day add less than 0.1%
 | `0x04` | `EE_ERROR_NOERASE_PAGE` | No erasable page during cleanup |
 | `0x05` | `EE_ERROR_NOERASING_PAGE` | No ERASING page during cleanup |
 | `0x06` | `EE_ERROR_NOACTIVE_NORECEIVE_NOVALID_PAGE` | Corrupt page state |
-| `0x07` | `EE_NO_DATA` | Variable never committed to Flash |
-| `0x08` | `EE_INVALID_VIRTUALADDRESS` | virtAddr not in variable definition table |
+| `0x07` | `EE_NO_DATA` | Internal lookup result: no committed Flash element found |
+| `0x08` | `EE_INVALID_VIRTUALADDRESS` | Requested byte range is reserved or out of bounds |
 | `0x09` | `EE_INVALID_PAGE` | Page index out of range |
 | `0x0A` | `EE_INVALID_PAGE_SEQUENCE` | Page state order invalid |
 | `0x0B` | `EE_INVALID_ELEMENT` | CRC mismatch |
@@ -1106,13 +1078,12 @@ The on-demand writes are negligible — even hundreds per day add less than 0.1%
 - [ ] `E3oF_Init(EE_FORCED_ERASE)` succeeds on cold boot, resolves bank-relative addresses correctly
 - [ ] `E3oF_Init(EE_CONDITIONAL_ERASE)` preserves committed data after standby
 - [ ] `E3oF_Write` returns immediately (no Flash access, ~1 µs)
-- [ ] `E3oF_Read` returns shadow RAM value for dirty variables
-- [ ] `E3oF_Read` returns Flash value for clean variables
-- [ ] `E3oF_Sync` commits dirty variables to inactive bank; written flags cleared
+- [ ] `E3oF_Read` returns shadow RAM values after init without Flash access
+- [ ] `E3oF_Sync` commits dirty 12-byte blocks to inactive bank; written flags cleared
 - [ ] `E3oF_Sync` returns `EE_CLEANUP_REQUIRED` at element threshold
 - [ ] `E3oF_CleanUp` completes page transfer + erase (inactive bank only)
 - [ ] `E3oF_CleanUp_IT` fires `E3oF_EndOfCleanup_UserCallback`
-- [ ] Write-coalescing: 5 writes to same variable between syncs produce 1 Flash element
+- [ ] Write-coalescing: 5 writes to same byte between syncs produce 1 Flash element
 - [ ] Power-loss during sync: prior committed data survives
 - [ ] Same firmware image runs correctly from either bank (sector addresses resolve to correct bank)
 
@@ -1122,7 +1093,7 @@ The on-demand writes are negligible — even hundreds per day add less than 0.1%
 - [ ] `FI_DetectInactiveBankBase` returns the opposite bank
 - [ ] Sector addresses resolve correctly: `inactive_bank_base + offset[N]`
 - [ ] `E3oF_PrepareSwap` mirrors all data to the active bank's EEPROM sectors
-- [ ] After swap + `E3oF_Init`, all variable values are intact
+- [ ] After swap + `E3oF_Init`, all EEPROM byte values are intact
 - [ ] `E3oF_WasSwapped` returns true after a swap, false on normal cold boot
 - [ ] Shadow RAM is correctly populated from mirrored data after swap
 - [ ] Swap from Bank A→B and Bank B→A both work
@@ -1175,8 +1146,8 @@ The on-demand writes are negligible — even hundreds per day add less than 0.1%
 |---|---|
 | **Element** | One Flash word: 12 bytes data + 2 bytes CRC + 2 bytes VirtAddr = 16 bytes |
 | **Page** | One 8 KB Flash sector holding 508 elements |
-| **Shadow RAM** | Per-instance RAM buffer (≤ 256 bytes) that holds current variable values |
-| **Written flag** | Per-variable bit indicating the shadow RAM value is newer than Flash |
+| **Shadow RAM** | Caller-owned per-instance RAM buffer that holds current EEPROM byte values |
+| **Written flag** | Per-byte bit indicating the shadow RAM value is newer than Flash |
 | **Sync** | Background operation that commits dirty shadow RAM entries to Flash |
 | **Cleanup** | Page transfer + physical erase of old pages |
 | **Instance** | An independent E3oF context with its own sectors, shadow RAM, and state |
@@ -1194,11 +1165,11 @@ The on-demand writes are negligible — even hundreds per day add less than 0.1%
 | E3oF operates in inactive bank | EEPROM sectors never overlap the executing firmware; both bank images are identical |
 | Mirror-on-swap protocol | `E3oF_PrepareSwap` mirrors all data to active bank before host swaps; incoming firmware finds data ready |
 | Shadow RAM + background sync | Decouples write latency from Flash program time; enables write-coalescing; reduces Flash wear |
-| Written flag at element granularity | Each variable maps to one Flash element; partial sync adds complexity with no benefit |
+| Written flag at byte granularity, sync at block granularity | Each EEPROM byte has a dirty bit; any dirty bit in a 12-byte block writes one Flash element |
 | 12-byte data per element | Fills the 128-bit Flash word efficiently (12 data + 2 CRC + 2 addr = 16 bytes) |
-| Byte-oriented API (`E3oF_Read`/`E3oF_Write` with size) | Single function for all variable widths; simpler than 8/16/32/96-bit per-size APIs |
-| Variable definition table instead of `NB_OF_VARIABLES` | Each variable has a size and shadow RAM offset; enables mixed-size variables per instance |
-| 256-byte shadow RAM cap | Bounds RAM consumption; sufficient for typical EEPROM use cases (config, calibration) |
+| Byte-oriented API (`E3oF_Read`/`E3oF_Write` with size) | Treats virtual EEPROM as a continuous byte space while preserving a compact API |
+| Continuous EEPROM byte space instead of a variable table | Removes fixed variable definitions; application layouts are simple byte offsets |
+| Caller-owned shadow RAM | Supports EEPROM spaces larger than 256 bytes without dynamic allocation in the core |
 | Multi-instance with opaque struct | Enables independent EEPROM pools; caller allocates; no global state |
 | Sector offset array (not absolute) | Decouples configuration from which bank is active; same config works for both banks |
 | Portable software CRC-16 | Removes HAL dependency from core; enables PC testing |

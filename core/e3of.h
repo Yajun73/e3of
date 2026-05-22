@@ -8,14 +8,22 @@
  * Typical usage:
  *
  *     E3oF_Instance g_eeprom;
+ *     uint8_t shadow[36];
+ *     uint8_t dirty[E3OF_WRITTEN_FLAGS_SIZE(sizeof(shadow))];
+ *     const uint32_t sectors[] = { 0x0F0000UL, 0x0F2000UL };
+ *     E3oF_Config cfg = {
+ *         sectors, 2U,
+ *         shadow, sizeof(shadow),
+ *         dirty
+ *     };
  *
  *     void init(void) {
- *         E3oF_Init(&g_eeprom, EE_FORCED_ERASE);
+ *         E3oF_Init(&g_eeprom, &cfg, EE_FORCED_ERASE);
  *     }
  *
  *     void task_write(void) {
- *         uint8_t val = 42;
- *         E3oF_Write(&g_eeprom, 0x0001, &val, 1);
+ *         uint8_t bytes[2] = {42, 43};
+ *         E3oF_Write(&g_eeprom, 0U, bytes, 2U);
  *     }
  *
  *     void task_sync(void) {
@@ -42,6 +50,7 @@ extern "C" {
 /**
  * @brief  Initialize an E3oF instance.
  * @param  inst       Pointer to caller-allocated instance.
+ * @param  config     Sector offsets, shadow RAM, and dirty flags.
  * @param  eraseType  EE_FORCED_ERASE for cold boot (erases all pages),
  *                    EE_CONDITIONAL_ERASE for standby wake-up (preserves
  *                    committed data).
@@ -55,7 +64,9 @@ extern "C" {
  * pages, finds the current ACTIVE page, restores the write pointer, and
  * populates shadow RAM from the latest committed Flash elements.
  */
-EE_Status E3oF_Init(E3oF_Instance* inst, EE_Erase_type eraseType);
+EE_Status E3oF_Init(E3oF_Instance* inst,
+                    const E3oF_Config* config,
+                    EE_Erase_type eraseType);
 
 /**
  * @brief  Format (erase) all pages, discarding all data.
@@ -72,39 +83,35 @@ EE_Status E3oF_Format(E3oF_Instance* inst, EE_Erase_type eraseType);
  *  -------------------------------------------------------------------------- */
 
 /**
- * @brief  Read a variable's value.
+ * @brief  Read one or more bytes from the virtual EEPROM space.
  * @param  inst      Instance pointer.
- * @param  virtAddr  Variable ID (1..65534, matching the definition table).
- * @param  data      [out] Buffer to receive the value.
- * @param  size      Size to read in bytes (must match the variable's
- *                   defined size).
- * @retval EE_OK                      Value copied to @p data.
- * @retval EE_NO_DATA                 Variable has never been written.
- * @retval EE_INVALID_VIRTUALADDRESS  @p virtAddr not found in the
- *                                    definition table.
+ * @param  virtAddr  Zero-based start byte index (0..config->shadow_ram_size-1).
+ * @param  data      [out] Buffer to receive @p size bytes.
+ * @param  size      Number of consecutive bytes to read.
+ * @retval EE_OK                      Bytes copied to @p data.
+ * @retval EE_INVALID_VIRTUALADDRESS  Range is empty or crosses the configured size.
  *
- * If the variable has a pending un-synced write in shadow RAM, the shadow
- * value is returned (read-your-writes).  Otherwise the latest committed
- * Flash value is returned.
+ * Values are copied from shadow RAM only.  E3oF_Init() restores shadow RAM
+ * from the latest committed Flash elements, and E3oF_Write() updates it
+ * directly.  This keeps foreground reads isolated from Flash access.
  */
-EE_Status E3oF_Read(E3oF_Instance* inst, uint16_t virtAddr, uint8_t* data, uint8_t size);
+EE_Status E3oF_Read(E3oF_Instance* inst, uint16_t virtAddr, uint8_t* data, uint16_t size);
 
 /**
- * @brief  Write a variable's value (to shadow RAM only).
+ * @brief  Write one or more bytes to the virtual EEPROM space.
  * @param  inst      Instance pointer.
- * @param  virtAddr  Variable ID (1..65534, matching the definition table).
- * @param  data      Pointer to the value bytes.
- * @param  size      Size in bytes (must match the variable's defined size).
- * @retval EE_OK                      Value buffered in shadow RAM.
- * @retval EE_INVALID_VIRTUALADDRESS  @p virtAddr not found in the
- *                                    definition table.
+ * @param  virtAddr  Zero-based start byte index (0..config->shadow_ram_size-1).
+ * @param  data      Pointer to @p size bytes.
+ * @param  size      Number of consecutive bytes to write.
+ * @retval EE_OK                      Bytes buffered in shadow RAM.
+ * @retval EE_INVALID_VIRTUALADDRESS  Range is empty or crosses the configured size.
  *
  * @note   This writes to shadow RAM and sets the written flag.  It does
  *         **not** access Flash.  Call E3oF_Sync() to commit to Flash.
- *         Multiple writes to the same variable between syncs are coalesced —
+ *         Multiple writes to the same byte between syncs are coalesced;
  *         only the last value is committed.
  */
-EE_Status E3oF_Write(E3oF_Instance* inst, uint16_t virtAddr, const uint8_t* data, uint8_t size);
+EE_Status E3oF_Write(E3oF_Instance* inst, uint16_t virtAddr, const uint8_t* data, uint16_t size);
 
 /* --------------------------------------------------------------------------
  *  Background sync
@@ -115,7 +122,7 @@ EE_Status E3oF_Write(E3oF_Instance* inst, uint16_t virtAddr, const uint8_t* data
  * @param  inst  Instance pointer.
  * @return EE_OK, EE_CLEANUP_REQUIRED, or an error code.
  *
- * For each variable with its written flag set, one 16-byte element is
+ * For each 12-byte EEPROM block with any written flag set, one 16-byte element is
  * programmed to the current ACTIVE page in the **inactive** Flash bank.
  *
  * If the element threshold (NB_MAX_WRITTEN_ELEMENTS) is reached, an
@@ -123,17 +130,17 @@ EE_Status E3oF_Write(E3oF_Instance* inst, uint16_t virtAddr, const uint8_t* data
  * The caller should then invoke E3oF_CleanUp() or E3oF_CleanUp_IT().
  *
  * @note   This function is synchronous and may take ~90 µs per dirty
- *         variable (Flash quad-word program time on STM32H5).  Do not
+ *         12-byte block (Flash quad-word program time on STM32H5).  Do not
  *         call from an ISR.
  */
 EE_Status E3oF_Sync(E3oF_Instance* inst);
 
 /**
- * @brief  Query the number of variables with pending (un-synced) writes.
+ * @brief  Query the number of EEPROM bytes with pending (un-synced) writes.
  * @param  inst  Instance pointer.
- * @return Count of variables whose written flag is set (0 .. VARIABLE_COUNT).
+ * @return Count of byte addresses whose written flag is set.
  */
-uint8_t E3oF_PendingWrites(E3oF_Instance* inst);
+uint16_t E3oF_PendingWrites(E3oF_Instance* inst);
 
 /* --------------------------------------------------------------------------
  *  Cleanup (page transfer + erase)
@@ -195,7 +202,7 @@ EE_Status E3oF_DeleteCorruptedFlashAddress(E3oF_Instance* inst, uint32_t address
  *   3. Writes a swap marker so the incoming firmware can detect the switch.
  *
  * After this returns EE_OK the host may safely swap banks.  The incoming
- * firmware calls E3oF_Init() normally — it will detect the swap marker
+ * firmware calls E3oF_Init() with its config — it will detect the swap marker
  * and populate shadow RAM from the mirrored data.
  */
 EE_Status E3oF_PrepareSwap(E3oF_Instance* inst);

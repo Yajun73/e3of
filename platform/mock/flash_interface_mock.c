@@ -3,9 +3,8 @@
  * @brief   RAM-backed mock Flash implementation for PC testing.
  *
  * Allocates RAM buffers to emulate Flash pages.  Supports dual-bank
- * operation by storing up to 2 × PAGES_NUMBER page mappings so that both
- * the inactive and active bank sector addresses can be read/written
- * simultaneously (needed for bank-swap tests).
+ * operation by storing multiple page mappings so that independent runtime
+ * configs and both bank mirrors can be read/written simultaneously.
  */
 
 #include "flash_interface.h"
@@ -23,15 +22,14 @@ typedef struct {
     uint8_t* buffer;
 } mock_page_t;
 
-#define MOCK_MAX_PAGES  (PAGES_NUMBER * 2U)  /* room for both banks */
+#define MOCK_MAX_PAGES  32U
 
 static mock_page_t mock_pages[MOCK_MAX_PAGES];
 static uint8_t     mock_page_count = 0U;
 
 static uint32_t mock_active_bank_base   = 0U;
 static uint32_t mock_inactive_bank_base = 0U;
-
-static const uint32_t sector_offsets[PAGES_NUMBER] = EEPROM_SECTOR_OFFSETS;
+static uint32_t mock_read_count         = 0U;
 
 /* --------------------------------------------------------------------------
  *  Page lookup / allocation
@@ -70,6 +68,7 @@ static int ensure_page(uint32_t base_addr)
 void MockFlash_Init(void)
 {
     mock_page_count = 0U;
+    mock_read_count = 0U;
     memset(mock_pages, 0, sizeof(mock_pages));
 }
 
@@ -96,6 +95,16 @@ void MockFlash_SetBankBases(uint32_t active, uint32_t inactive)
     mock_inactive_bank_base = inactive;
 }
 
+uint32_t MockFlash_GetReadCount(void)
+{
+    return mock_read_count;
+}
+
+void MockFlash_ResetReadCount(void)
+{
+    mock_read_count = 0U;
+}
+
 /* --------------------------------------------------------------------------
  *  Flash interface implementation
  *  -------------------------------------------------------------------------- */
@@ -110,23 +119,28 @@ uint32_t FI_DetectInactiveBankBase(void)
     return mock_inactive_bank_base;
 }
 
-void FI_ResolveSectorAddresses(uint32_t inactive_bank_base, uint32_t* addresses)
+void FI_ResolveSectorAddresses(uint32_t inactive_bank_base,
+                               const uint32_t* sector_offsets,
+                               uint8_t page_count,
+                               uint32_t* addresses)
 {
-    for (uint8_t i = 0U; i < PAGES_NUMBER; i++) {
+    for (uint8_t i = 0U; i < page_count; i++) {
         addresses[i] = inactive_bank_base + sector_offsets[i];
         ensure_page(addresses[i]);
     }
 }
 
-uint32_t FI_MirrorSectorAddress(uint8_t page_index)
+uint32_t FI_MirrorSectorAddress(uint32_t active_bank_base, uint32_t sector_offset)
 {
-    uint32_t addr = mock_active_bank_base + sector_offsets[page_index];
+    uint32_t addr = active_bank_base + sector_offset;
     ensure_page(addr);
     return addr;
 }
 
 void FI_ReadElement(uint32_t Address, uint8_t* buffer, uint16_t size)
 {
+    mock_read_count++;
+
     int idx = find_page_index(Address);
     if (idx < 0) {
         memset(buffer, 0xFF, size);
@@ -166,11 +180,10 @@ EE_Status FI_WriteDoubleWord(uint32_t Address, uint64_t* Data, EE_Write_type Wri
     return EE_OK;
 }
 
-EE_Status FI_PageErase(uint32_t Page, uint16_t NbPages)
+EE_Status FI_PageErase(uint32_t PageAddress, uint16_t NbPages)
 {
-    /* Page is logical page index.  Re-resolve what its address is. */
     for (uint16_t i = 0U; i < NbPages; i++) {
-        uint32_t addr = mock_inactive_bank_base + sector_offsets[Page + i];
+        uint32_t addr = PageAddress + ((uint32_t)i * FLASH_PAGE_SIZE);
         int idx = find_page_index(addr);
         if (idx >= 0) {
             memset(mock_pages[idx].buffer, 0xFF, FLASH_PAGE_SIZE);
@@ -180,9 +193,9 @@ EE_Status FI_PageErase(uint32_t Page, uint16_t NbPages)
     return EE_OK;
 }
 
-EE_Status FI_PageErase_IT(uint32_t Page, uint16_t NbPages)
+EE_Status FI_PageErase_IT(uint32_t PageAddress, uint16_t NbPages)
 {
-    return FI_PageErase(Page, NbPages);
+    return FI_PageErase(PageAddress, NbPages);
 }
 
 EE_Status FI_DeleteCorruptedFlashAddress(uint32_t Address)

@@ -34,12 +34,6 @@
 #define SECTOR_OFFSET_BANK2 128U
 
 /* --------------------------------------------------------------------------
- *  Sector offsets (from config)
- *  -------------------------------------------------------------------------- */
-
-static const uint32_t sector_offsets[PAGES_NUMBER] = EEPROM_SECTOR_OFFSETS;
-
-/* --------------------------------------------------------------------------
  *  Bank detection
  *  -------------------------------------------------------------------------- */
 
@@ -69,17 +63,19 @@ uint32_t FI_DetectInactiveBankBase(void)
  *  Sector address resolution
  *  -------------------------------------------------------------------------- */
 
-void FI_ResolveSectorAddresses(uint32_t inactive_bank_base, uint32_t* addresses)
+void FI_ResolveSectorAddresses(uint32_t inactive_bank_base,
+                               const uint32_t* sector_offsets,
+                               uint8_t page_count,
+                               uint32_t* addresses)
 {
-    for (uint8_t i = 0U; i < PAGES_NUMBER; i++) {
+    for (uint8_t i = 0U; i < page_count; i++) {
         addresses[i] = inactive_bank_base + sector_offsets[i];
     }
 }
 
-uint32_t FI_MirrorSectorAddress(uint8_t page_index)
+uint32_t FI_MirrorSectorAddress(uint32_t active_bank_base, uint32_t sector_offset)
 {
-    uint32_t active_bank = FI_DetectActiveBankBase();
-    return active_bank + sector_offsets[page_index];
+    return active_bank_base + sector_offset;
 }
 
 /* --------------------------------------------------------------------------
@@ -127,22 +123,10 @@ EE_Status FI_WriteDoubleWord(uint32_t Address, uint64_t* Data, EE_Write_type Wri
  * On STM32H5 in dual-bank mode, each bank has ~128 sectors (0..127).
  * Sectors in Bank 2 are numbered 128 + physical_sector_index.
  */
-static uint32_t page_to_sector(uint32_t page)
+static uint32_t page_address_to_sector(uint32_t page_address)
 {
-    /* The page address tells us which bank */
-    const uint32_t* addrs = NULL; /* resolved at first call */
-    static uint32_t resolved[PAGES_NUMBER];
-    static bool     resolved_init = false;
-
-    if (!resolved_init) {
-        uint32_t inactive = FI_DetectInactiveBankBase();
-        FI_ResolveSectorAddresses(inactive, resolved);
-        resolved_init = true;
-    }
-
-    uint32_t addr    = resolved[page];
-    uint32_t bank_base = (addr >= FLASH_BANK2_BASE) ? FLASH_BANK2_BASE : FLASH_BANK1_BASE;
-    uint32_t offset  = addr - bank_base;
+    uint32_t bank_base = (page_address >= FLASH_BANK2_BASE) ? FLASH_BANK2_BASE : FLASH_BANK1_BASE;
+    uint32_t offset  = page_address - bank_base;
     uint32_t sector  = offset / FLASH_SECTOR_SIZE;
 
     if (bank_base == FLASH_BANK2_BASE) {
@@ -152,7 +136,7 @@ static uint32_t page_to_sector(uint32_t page)
     return sector;
 }
 
-EE_Status FI_PageErase(uint32_t Page, uint16_t NbPages)
+EE_Status FI_PageErase(uint32_t PageAddress, uint16_t NbPages)
 {
     FLASH_EraseInitTypeDef erase_init;
     uint32_t               sector_error = 0U;
@@ -160,7 +144,7 @@ EE_Status FI_PageErase(uint32_t Page, uint16_t NbPages)
 
     erase_init.TypeErase   = FLASH_TYPEERASE_SECTORS;
     erase_init.Banks       = FLASH_BANK_BOTH;  /* HAL resolves the correct bank */
-    erase_init.Sector      = page_to_sector(Page);
+    erase_init.Sector      = page_address_to_sector(PageAddress);
     erase_init.NbSectors   = NbPages;
 
     hal_status = HAL_FLASHEx_Erase(&erase_init, &sector_error);
@@ -171,14 +155,14 @@ EE_Status FI_PageErase(uint32_t Page, uint16_t NbPages)
     return EE_OK;
 }
 
-EE_Status FI_PageErase_IT(uint32_t Page, uint16_t NbPages)
+EE_Status FI_PageErase_IT(uint32_t PageAddress, uint16_t NbPages)
 {
     FLASH_EraseInitTypeDef erase_init;
     HAL_StatusTypeDef      hal_status;
 
     erase_init.TypeErase   = FLASH_TYPEERASE_SECTORS;
     erase_init.Banks       = FLASH_BANK_BOTH;
-    erase_init.Sector      = page_to_sector(Page);
+    erase_init.Sector      = page_address_to_sector(PageAddress);
     erase_init.NbSectors   = NbPages;
 
     hal_status = HAL_FLASHEx_Erase_IT(&erase_init);

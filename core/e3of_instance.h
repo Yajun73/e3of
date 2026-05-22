@@ -20,21 +20,23 @@
 #include "e3of_conf_test.h"
 #endif
 
+#ifndef E3OF_MAX_PAGES
+#define E3OF_MAX_PAGES PAGES_NUMBER
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 struct E3oF_Instance {
-    /* Resolved physical addresses */
-    uint32_t sector_addrs[PAGES_NUMBER];   /* inactive bank */
-    uint32_t mirror_addrs[PAGES_NUMBER];   /* active bank (for swap) */
+    const E3oF_Config* config;
 
-    /* Shadow RAM */
-    uint8_t  shadow_ram[E3OF_SHADOW_RAM_SIZE];
-    uint8_t  written_flags[(E3OF_VARIABLE_COUNT + 7U) / 8U];
+    /* Resolved physical addresses */
+    uint32_t sector_addrs[E3OF_MAX_PAGES]; /* inactive bank */
+    uint32_t mirror_addrs[E3OF_MAX_PAGES]; /* active bank (for swap) */
 
     /* Page state */
-    uint8_t  current_active_page;          /* 0 .. PAGES_NUMBER-1 */
+    uint8_t  current_active_page;          /* 0 .. config->page_count-1 */
     uint32_t address_next_write;           /* byte offset within active page */
     uint16_t nb_written_elements;          /* total elements in active + valid */
 

@@ -26,7 +26,7 @@
 
 /**
  * @brief  EE_Status return codes for all E3oF API functions.
- * @note   Error codes occupy bits [7:0].  Bit 8 signals a cleanup request.
+ * @note   Error codes occupy bits [7:0]. Bit 8 signals a cleanup request.
  *         Use EE_STATUSMASK_ERROR and EE_STATUSMASK_CLEANUP to decode.
  */
 typedef enum {
@@ -48,6 +48,7 @@ typedef enum {
     EE_TRANSFER_ERROR                      = 0x0CU,
     EE_DELETE_ERROR                        = 0x0DU,
     EE_INVALID_BANK_CFG                    = 0x0EU,
+    EE_INVALID_CONFIG                      = 0x13U,
 
     /* --- Internal codes (not returned to caller) ------------------------- */
     EE_NO_PAGE_FOUND                       = 0x0FU,
@@ -63,6 +64,10 @@ typedef enum {
 #define EE_STATUSMASK_ERROR   ((uint16_t)0x00FFU)
 /** Mask selecting the cleanup-required flag from an EE_Status value. */
 #define EE_STATUSMASK_CLEANUP ((uint16_t)0x0100U)
+
+/** Dirty-flag buffer bytes required for a shadow RAM buffer. */
+#define E3OF_WRITTEN_FLAGS_SIZE(shadow_ram_size_) \
+    ((uint16_t)(((uint16_t)(shadow_ram_size_) / 8U) + 1U))
 
 /* --------------------------------------------------------------------------
  *  Erase type
@@ -87,7 +92,7 @@ typedef enum {
  */
 typedef enum {
     EE_TRANSFER,     /**< Element written during a page transfer. */
-    EE_SIMPLE_WRITE, /**< Normal variable write (sync). */
+    EE_SIMPLE_WRITE, /**< Normal EEPROM block write (sync). */
     EE_SET_PAGE,     /**< Writing a page-state header marker. */
     EE_INIT_WRITE    /**< Dummy write during E3oF_Init. */
 } EE_Write_type;
@@ -109,21 +114,23 @@ typedef enum {
 } EE_State_type;
 
 /* --------------------------------------------------------------------------
- *  Variable definition
+ *  Instance configuration
  *  -------------------------------------------------------------------------- */
 
 /**
- * @brief  Describes one virtual EEPROM variable.
+ * @brief  Runtime configuration for one E3oF instance.
  *
- * Each variable has a unique 16-bit virtual address, a fixed data size
- * (1–12 bytes), and a compile-time-assigned offset into the shadow-RAM
- * buffer where its current value is kept.
+ * Each instance can use a different Flash sector pool and caller-owned
+ * EEPROM backing buffers. Public virtual addresses are zero-based byte
+ * indexes in the range 0..shadow_ram_size-1.
  */
 typedef struct {
-    uint16_t virt_addr;     /**< Virtual address (variable ID). 0x0000 and 0xFFFF reserved. */
-    uint8_t  data_size;     /**< Size in bytes (1–12). */
-    uint8_t  shadow_offset; /**< Byte offset within the shadow-RAM buffer. */
-} E3oF_VarDef;
+    const uint32_t* sector_offsets;    /**< Bank-relative sector offsets. */
+    uint8_t         page_count;        /**< Number of Flash sectors in this instance. */
+    uint8_t*        shadow_ram;        /**< Caller-owned EEPROM shadow RAM. */
+    uint16_t        shadow_ram_size;   /**< EEPROM byte capacity and shadow RAM size. */
+    uint8_t*        written_flags;     /**< Dirty bitset, E3OF_WRITTEN_FLAGS_SIZE(shadow_ram_size) bytes. */
+} E3oF_Config;
 
 /* --------------------------------------------------------------------------
  *  Opaque instance handle
@@ -131,7 +138,7 @@ typedef struct {
 
 /**
  * @brief  Opaque handle for one E3oF instance.
- * @note   Allocated statically by the application.  The struct definition
+ * @note   Allocated statically by the application. The struct definition
  *         is private to e3of.c.
  */
 typedef struct E3oF_Instance E3oF_Instance;

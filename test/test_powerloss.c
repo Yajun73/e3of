@@ -13,43 +13,47 @@
 TEST(powerloss_recovery)
 {
     E3oF_Instance inst;
+    E3oF_TestStorage storage;
     EE_Status     s;
 
     MockFlash_Init();
+    E3oF_TestStorage_Init(&storage, NULL, PAGES_NUMBER, E3OF_TEST_DEFAULT_EEPROM_SIZE);
 
-    /* Write and sync some data */
-    s = E3oF_Init(&inst, EE_FORCED_ERASE);
+    s = E3oF_Init(&inst, &storage.config, EE_FORCED_ERASE);
     ASSERT_OK(s);
 
-    uint8_t d1[4] = {0xCA, 0xFE, 0xBA, 0xBE};
-    s = E3oF_Write(&inst, 0x0001, d1, 4);
+    uint8_t d1 = 0xCA;
+    s = E3oF_Write(&inst, 0U, &d1, 1U);
     ASSERT_OK(s);
     s = E3oF_Sync(&inst);
     ASSERT_OK(s);
 
-    /* Simulate power-loss: re-init and verify synced data survives */
     E3oF_Instance inst2;
-    s = E3oF_Init(&inst2, EE_CONDITIONAL_ERASE);
+    E3oF_TestStorage storage2;
+    E3oF_TestStorage_Init(&storage2, NULL, PAGES_NUMBER, E3OF_TEST_DEFAULT_EEPROM_SIZE);
+
+    s = E3oF_Init(&inst2, &storage2.config, EE_CONDITIONAL_ERASE);
     ASSERT_OK(s);
 
-    uint8_t val[4];
-    s = E3oF_Read(&inst2, 0x0001, val, 4);
+    uint8_t val;
+    s = E3oF_Read(&inst2, 0U, &val, 1U);
     ASSERT_OK(s);
-    ASSERT(memcmp(val, d1, 4) == 0);
+    ASSERT_EQ(val, d1);
 
-    /* Un-synced write should be lost on re-init */
-    uint8_t d2[4] = {0xDE, 0xAD, 0xBE, 0xEF};
-    s = E3oF_Write(&inst2, 0x0001, d2, 4);
+    uint8_t d2 = 0xDE;
+    s = E3oF_Write(&inst2, 0U, &d2, 1U);
     ASSERT_OK(s);
 
-    /* Re-init without sync — shadow RAM lost */
     E3oF_Instance inst3;
-    s = E3oF_Init(&inst3, EE_CONDITIONAL_ERASE);
+    E3oF_TestStorage storage3;
+    E3oF_TestStorage_Init(&storage3, NULL, PAGES_NUMBER, E3OF_TEST_DEFAULT_EEPROM_SIZE);
+
+    s = E3oF_Init(&inst3, &storage3.config, EE_CONDITIONAL_ERASE);
     ASSERT_OK(s);
 
-    s = E3oF_Read(&inst3, 0x0001, val, 4);
+    s = E3oF_Read(&inst3, 0U, &val, 1U);
     ASSERT_OK(s);
-    ASSERT(memcmp(val, d1, 4) == 0); /* Old committed value, not d2 */
+    ASSERT_EQ(val, d1);
 
     MockFlash_DeInit();
 }
